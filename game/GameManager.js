@@ -67,14 +67,15 @@ class GameManager {
   }
 
   joinRoom(code, playerId, playerName, isPresentation) {
-    const room = this.getRoom(code);
+    const normalizedCode = code?.toUpperCase();
+    const room = this.getRoom(normalizedCode);
     if (!room) return { error: "Raum nicht gefunden" };
 
     // Cancel cleanup if room was marked for deletion
-    if (this.cleanupTimeouts.has(code)) {
-      console.log(`Löschung für Raum ${code} abgebrochen (Neuer Joiner).`);
-      clearTimeout(this.cleanupTimeouts.get(code));
-      this.cleanupTimeouts.delete(code);
+    if (this.cleanupTimeouts.has(normalizedCode)) {
+      console.log(`Löschung für Raum ${normalizedCode} abgebrochen (Neuer Joiner).`);
+      clearTimeout(this.cleanupTimeouts.get(normalizedCode));
+      this.cleanupTimeouts.delete(normalizedCode);
     }
 
     if (room.state === "finished") return { error: "Spiel ist beendet" };
@@ -152,7 +153,7 @@ class GameManager {
         if (p.id !== playerId) p.isHost = false;
       });
       console.log(
-        `${playerName} ist neuer Admin in Raum ${code} (erster Joiner)`,
+        `${playerName} ist neuer Admin in Raum ${normalizedCode} (erster Joiner)`,
       );
     }
 
@@ -182,7 +183,8 @@ class GameManager {
   }
 
   leaveRoom(code, playerId) {
-    const room = this.getRoom(code);
+    const normalizedCode = code?.toUpperCase();
+    const room = this.getRoom(normalizedCode);
     if (!room) return null;
 
     const leavingPlayer = room.players.find((p) => p.id === playerId);
@@ -232,15 +234,21 @@ class GameManager {
 
     if (room.players.length === 0) {
       // Grace period: 30s before destroying room to allow reconnects
-      console.log(`Raum ${code} leer. Löschung in 30s...`);
+      console.log(`Raum ${normalizedCode} leer. Löschung in 30s...`);
+      if (this.cleanupTimeouts.has(normalizedCode)) {
+        clearTimeout(this.cleanupTimeouts.get(normalizedCode));
+      }
       const timeout = setTimeout(() => {
-        if (this.rooms.has(code) && this.rooms.get(code).players.length === 0) {
-          console.log(`Raum ${code} gelöscht (Timeout).`);
-          this.rooms.delete(code);
-          this.cleanupTimeouts.delete(code);
+        if (
+          this.rooms.has(normalizedCode) &&
+          this.rooms.get(normalizedCode).players.length === 0
+        ) {
+          console.log(`Raum ${normalizedCode} gelöscht (Timeout).`);
+          this.rooms.delete(normalizedCode);
+          this.cleanupTimeouts.delete(normalizedCode);
         }
       }, 30000);
-      this.cleanupTimeouts.set(code, timeout);
+      this.cleanupTimeouts.set(normalizedCode, timeout);
       return null;
     }
 
@@ -253,7 +261,7 @@ class GameManager {
       room.players.forEach((p) => (p.isHost = false));
       newHost.isHost = true;
       console.log(
-        `Admin-Wechsel in Raum ${code}: neuer Admin ist ${newHost.name}`,
+        `Admin-Wechsel in Raum ${normalizedCode}: neuer Admin ist ${newHost.name}`,
       );
     }
 
@@ -334,9 +342,32 @@ class GameManager {
     return room.gameInstance.submitClue(playerId, clue);
   }
 
-  submitGuess(code, guess) {
+  submitGuess(code, playerId, guess) {
     const room = this.getRoom(code);
     if (!room || !room.gameInstance) return { error: "Kein Spiel aktiv" };
+    if (room.gameType !== "hotzone") return { error: "Falsches Spiel" };
+
+    if (room.gameInstance.state.roundPhase !== "guess") {
+      return { error: "Aktuell kann nicht geraten werden" };
+    }
+
+    const player = room.players.find((p) => p.id === playerId);
+    if (!player) return { error: "Spieler nicht gefunden" };
+
+    const currentTeam = room.gameInstance.state.currentTeam;
+    if (player.team !== currentTeam) {
+      return { error: "Nicht dein Team ist am Zug" };
+    }
+
+    const currentPlayer = room.gameInstance.getCurrentPlayer();
+    const teamMembers = room.teams[currentTeam] || [];
+    if (
+      currentPlayer &&
+      currentPlayer.id === playerId &&
+      teamMembers.length > 1
+    ) {
+      return { error: "Der Hinweisgeber darf nicht raten" };
+    }
 
     const result = room.gameInstance.submitGuess(guess);
     result.room = room; // Client expects room info in result sometimes

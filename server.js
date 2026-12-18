@@ -62,16 +62,7 @@ function sanitizeRoom(room) {
 function emitPlayerUpdate(room) {
   if (!room) return;
   try {
-    const safeRoom = {
-      code: room.code,
-      hostId: room.hostId,
-      players: room.players,
-      teams: room.teams,
-      state: room.state,
-      gameType: room.gameType,
-      scores: room.scores,
-    };
-    io.to(room.code).emit("playerUpdate", safeRoom);
+    io.to(room.code).emit("playerUpdate", sanitizeRoom(room));
   } catch (e) {
     console.error("Error emitting playerUpdate:", e);
   }
@@ -309,7 +300,7 @@ io.on("connection", (socket) => {
 
   socket.on("submitGuess", (guess) => {
     if (!currentRoom) return;
-    const result = gameManager.submitGuess(currentRoom, parseInt(guess));
+    const result = gameManager.submitGuess(currentRoom, socket.id, parseInt(guess));
     if (result.error) {
       socket.emit("error", result.error);
       return;

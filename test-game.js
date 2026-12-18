@@ -14,6 +14,7 @@
 
 const { io } = require("socket.io-client");
 const { spawn } = require("child_process");
+const GameManager = require("./game/GameManager");
 
 // ===== Configuration =====
 const TEST_PORT = 3001;
@@ -360,13 +361,21 @@ async function testHotzoneFullGame() {
       "Hinweis korrekt übermittelt",
     );
 
+    // Find a valid guessing teammate (same team as active player, but not the clue-giver)
+    const activeTeam = statesAfterClue[0].currentTeam;
+    const guessingSocket = allSockets.find((s, idx) => {
+      const player = statesAfterClue[idx].players.find((p) => p.id === s.id);
+      return player && player.team === activeTeam && !statesAfterClue[idx].isActivePlayer;
+    });
+    assert(guessingSocket !== undefined, "Ratender Teammate gefunden");
+
     // Non-active team member guesses
     const guessNumber = statesAfterClue[0].currentNumber || 5;
 
     // submitGuess sends both roundResult AND gameState, so we need to consume both
     const roundResultPromise = waitFor(host, "roundResult");
     const guessGameStates = allSockets.map((s) => waitFor(s, "gameState"));
-    host.emit("submitGuess", guessNumber);
+    guessingSocket.emit("submitGuess", guessNumber);
 
     const roundResult = await roundResultPromise;
     await Promise.all(guessGameStates); // Drain the gameState from submitGuess
@@ -474,15 +483,26 @@ async function testJeopardyFullGame() {
     // Evaluate: correct answer
     const activeTeamBefore = statesA[0].activeTeamId;
     const scoreBefore = statesA[0].scores[activeTeamBefore] || 0;
+    const playerUpdatePromise = waitFor(host, "playerUpdate");
     activeSocket.emit("evaluateAnswer", true);
-    const statesEval = await Promise.all(
-      allSockets.map((s) => waitFor(s, "gameState")),
-    );
+    const [playerUpdateEval, statesEval] = await Promise.all([
+      playerUpdatePromise,
+      Promise.all(allSockets.map((s) => waitFor(s, "gameState"))),
+    ]);
     assert(statesEval[0].roundPhase === "board", "Zurück zum Board");
     const scoreAfter = statesEval[0].scores[activeTeamBefore] || 0;
     assert(
       scoreAfter === scoreBefore + 100,
       "Punkte wurden dem aktiven Team gutgeschrieben",
+    );
+    assert(
+      playerUpdateEval.scores &&
+        playerUpdateEval.scores[activeTeamBefore] === scoreBefore + 100,
+      "playerUpdate enthält synchronisierte Jeopardy-Scores",
+    );
+    assert(
+      playerUpdateEval.gameInstance === undefined,
+      "playerUpdate leakt keine gameInstance",
     );
 
     // Check that question is marked as answered
@@ -870,6 +890,162 @@ async function testReconnectInvalidRoom() {
   }
 }
 
+/**
+ * TEST 12: Regression - Room Code Normalization in GameManager
+ */
+async function testRoomCodeNormalization() {
+  console.log("\n🔤 Test: Regression - Room Code Normalisierung");
+  console.log("─".repeat(50));
+
+  const gm = new GameManager();
+  const room = gm.createRoom("host-1", "Host", false);
+  const upperCode = room.code;
+  const lowerCode = upperCode.toLowerCase();
+
+  // Leave using lowercase code -> cleanup timeout must be keyed by uppercase code
+  gm.leaveRoom(lowerCode, "host-1");
+  assert(
+    gm.cleanupTimeouts.has(upperCode),
+    "Cleanup-Timeout wird unter normalisiertem (Uppercase) Code gespeichert",
+  );
+  assert(
+    !gm.cleanupTimeouts.has(lowerCode),
+    "Kein Cleanup-Timeout unter Lowercase-Code geleakt",
+  );
+
+  // Rejoin using lowercase code -> must cancel and remove the uppercase cleanup timeout
+  const rejoinRes = gm.joinRoom(lowerCode, "player-2", "Spieler2", false);
+  assert(!rejoinRes.error, "Beitritt mit Lowercase-Code erfolgreich");
+  assert(
+    !gm.cleanupTimeouts.has(upperCode) && gm.cleanupTimeouts.size === 0,
+    "Cleanup-Timeout bei Lowercase-Join sauber abgebrochen",
+  );
+
+  // Verify timeout callback deletes uppercase room key when triggered
+  let capturedCallback = null;
+  const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
+  try {
+    global.setTimeout = (fn) => {
+      capturedCallback = fn;
+      return { fakeTimer: true };
+    };
+    global.clearTimeout = () => {};
+
+    gm.leaveRoom(lowerCode, "player-2");
+    assert(
+      typeof capturedCallback === "function",
+      "Cleanup-Callback wurde nach letztem Leave geplant",
+    );
+    capturedCallback();
+    assert(
+      !gm.rooms.has(upperCode),
+      "Timeout-Callback löscht Raum unter normalisiertem Code",
+    );
+    assert(
+      gm.cleanupTimeouts.size === 0,
+      "Cleanup-Map nach Timeout-Löschung leer",
+    );
+  } finally {
+    global.setTimeout = origSetTimeout;
+    global.clearTimeout = origClearTimeout;
+  }
+}
+
+/**
+ * TEST 13: Regression - Hotzone submitGuess Turn & Player Validation
+ */
+async function testSubmitGuessValidation() {
+  console.log("\n🛡️ Test: Regression - Hotzone submitGuess Validierung");
+  console.log("─".repeat(50));
+
+  const host = createSocket("Host");
+  const p1 = createSocket("Spieler1");
+  const p2 = createSocket("Spieler2");
+  const p3 = createSocket("Spieler3");
+  const sockets = [host, p1, p2, p3];
+
+  try {
+    await waitConnected(sockets);
+
+    host.emit("createRoom", "Host", false);
+    const room = await waitFor(host, "roomCreated");
+    const code = room.code;
+
+    for (const [s, name] of [
+      [p1, "Spieler1"],
+      [p2, "Spieler2"],
+      [p3, "Spieler3"],
+    ]) {
+      s.emit("joinRoom", { code, playerName: name });
+      await waitFor(s, "roomJoined");
+    }
+
+    host.emit("assignTeam", 1);
+    p1.emit("assignTeam", 1);
+    p2.emit("assignTeam", 2);
+    p3.emit("assignTeam", 2);
+    await delay(500);
+
+    host.emit("startGame", "hotzone");
+    const states = await Promise.all(sockets.map((s) => waitFor(s, "gameState")));
+
+    const activeIdx = states.findIndex((s) => s.isActivePlayer);
+    const activeSocket = sockets[activeIdx];
+    const activeTeam = states[0].currentTeam;
+
+    const teammateSocket = sockets.find((s, idx) => {
+      const player = states[idx].players.find((p) => p.id === s.id);
+      return player && player.team === activeTeam && idx !== activeIdx;
+    });
+    const wrongTeamSocket = sockets.find((s, idx) => {
+      const player = states[idx].players.find((p) => p.id === s.id);
+      return player && player.team !== activeTeam;
+    });
+
+    // 1. Guessing before clue phase is over must be rejected
+    teammateSocket.emit("submitGuess", 5);
+    const phaseErr = await waitFor(teammateSocket, "error");
+    assert(
+      phaseErr === "Aktuell kann nicht geraten werden",
+      "Raten vor Hinweis-Abgabe wird abgelehnt",
+    );
+
+    // Submit clue so phase becomes 'guess'
+    activeSocket.emit("submitClue", "Validierungs-Hinweis");
+    await Promise.all(sockets.map((s) => waitFor(s, "gameState")));
+
+    // 2. Clue-giver must NOT be allowed to guess on a multi-player team
+    activeSocket.emit("submitGuess", 5);
+    const clueGiverErr = await waitFor(activeSocket, "error");
+    assert(
+      clueGiverErr === "Der Hinweisgeber darf nicht raten",
+      "Hinweisgeber darf nicht selbst raten",
+    );
+
+    // 3. Player on the wrong team must NOT be allowed to guess
+    wrongTeamSocket.emit("submitGuess", 5);
+    const wrongTeamErr = await waitFor(wrongTeamSocket, "error");
+    assert(
+      wrongTeamErr === "Nicht dein Team ist am Zug",
+      "Spieler des falschen Teams darf nicht raten",
+    );
+
+    // 4. Valid teammate on active team IS allowed to guess
+    const roundResultPromise = waitFor(host, "roundResult");
+    const statePromises = sockets.map((s) => waitFor(s, "gameState"));
+    teammateSocket.emit("submitGuess", 5);
+    const roundResult = await roundResultPromise;
+    await Promise.all(statePromises);
+    assert(
+      roundResult.guess === 5,
+      "Teammate des aktiven Teams darf erfolgreich raten",
+    );
+  } finally {
+    disconnectAll(sockets);
+  }
+}
+
 // ===== Main Runner =====
 
 async function runAllTests() {
@@ -927,6 +1103,8 @@ async function runAllTests() {
     await testReconnectLobby();
     await testReconnectMidGame();
     await testReconnectInvalidRoom();
+    await testRoomCodeNormalization();
+    await testSubmitGuessValidation();
   } catch (err) {
     console.error(`\n💥 Test-Fehler: ${err.message}`);
     failed++;
