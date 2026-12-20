@@ -84,9 +84,12 @@ class GameManager {
     const existingById = room.players.find((p) => p.id === playerId);
     if (existingById) return { room, alreadyJoined: true };
 
-    const existingByName = room.players.find((p) => p.name === playerName);
+    const cleanName = typeof playerName === "string" ? playerName.trim() : "";
+    const existingByName = room.players.find(
+      (p) => (p.name || "").trim().toLowerCase() === cleanName.toLowerCase(),
+    );
     if (existingByName) {
-      // Reconnect logic
+      // Reconnect logic (case- & whitespace-insensitive so mobile reloads keep score & role)
       const oldId = existingByName.id;
       existingByName.id = playerId;
 
@@ -105,17 +108,15 @@ class GameManager {
         existingByName.isPresentation = !!isPresentation;
       }
 
-      // Restore Jeopardy score if player had one under old ID
-      if (room.gameInstance && room.gameType === "jeopardy") {
-        const scores = room.gameInstance.state.scores;
-        if (scores[oldId] !== undefined) {
-          scores[playerId] = scores[oldId];
-          delete scores[oldId];
+      // Restore active player / scores across both Jeopardy and Hotzone
+      if (room.gameInstance && room.gameInstance.state) {
+        const st = room.gameInstance.state;
+        if (room.gameType === "jeopardy" && st.scores && st.scores[oldId] !== undefined) {
+          st.scores[playerId] = st.scores[oldId];
+          delete st.scores[oldId];
         }
-        // Also update activePlayerId if it was this player
-        if (room.gameInstance.state.activePlayerId === oldId) {
-          room.gameInstance.state.activePlayerId = playerId;
-        }
+        if (st.activePlayerId === oldId) st.activePlayerId = playerId;
+        if (st.clueGiverId === oldId) st.clueGiverId = playerId;
       }
 
       return { room, reconnected: true };
